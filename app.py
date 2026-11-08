@@ -12,6 +12,10 @@ import io
 import logging
 import requests
 from gradcam import generate_gradcam_visualization, create_comparison_image
+from mri_quality import (
+    run_quality_control, run_local_compatibility_check, check_upload_safety,
+    OASIS1_ZERO_FRAC_RANGE,
+)
 import numpy as np
 import re
 
@@ -875,8 +879,45 @@ elif options == 'Диагностика':
 
     if uploaded_file:
         # Display uploaded image with modern styling
-        image = Image.open(uploaded_file)
+        try:
+            image = Image.open(uploaded_file)  # header-only — does not decode pixels yet
+        except Exception:
+            st.error("**Файл повреждён или не является изображением.** Загрузите корректный JPG/PNG.")
+            st.stop()
+
+        # Upload-safety gate (v0.5): file size + declared pixel dimensions,
+        # checked from the header BEFORE any decode. Must run before
+        # .load()/.convert()/np.array() anywhere below — those are what
+        # actually allocate and decode pixel buffers, so a large-file or
+        # decompression-bomb upload must never reach them.
+        is_safe, safety_reasons = check_upload_safety(uploaded_file.size, image.width, image.height)
+        if not is_safe:
+            st.error("**Файл отклонён по соображениям безопасности:**\n\n" +
+                      "\n".join(f"- {r}" for r in safety_reasons))
+            st.stop()
+
+        try:
+            image.load()  # now safe to decode — size/dimensions already bounded above
+        except Exception:
+            st.error("**Файл повреждён или не является изображением.** Загрузите корректный JPG/PNG.")
+            st.stop()
         image_base64 = f"data:image/{'jpeg' if uploaded_file.type == 'image/jpeg' else 'png'};base64,{base64.b64encode(uploaded_file.getvalue()).decode()}"
+
+        # STAGE 0 (v0.5): local Quality Control + MRI Compatibility checks —
+        # run before Pixtral. Independent of any third-party API being up,
+        # and catches the exact failure class (a color, non-MRI image
+        # accepted with false confidence) that was found live in production.
+        quality_report = run_quality_control(image)
+        if quality_report.overall == "REJECT":
+            st.error("**Изображение не прошло технический контроль качества:**\n\n" +
+                      "\n".join(f"- {r}" for r in quality_report.reasons))
+            st.stop()
+
+        compatibility_report = run_local_compatibility_check(image)
+        if compatibility_report.status == "INCOMPATIBLE":
+            st.error("**Изображение несовместимо с ожидаемым типом снимка:**\n\n" +
+                      "\n".join(f"- {r}" for r in compatibility_report.reasons))
+            st.stop()
 
         col1, col2, col3 = st.columns([1, 2, 1])
         with col2:
@@ -897,19 +938,20 @@ elif options == 'Диагностика':
 
         if is_valid is None:
             # The check itself failed (API error/timeout) — this is NOT a
-            # confirmed "yes, this is an MRI", and must not be shown as one.
-            # (A previous version of this code showed a green "Изображение
-            # проверено" success banner in exactly this case, which let a
-            # clearly non-medical image through with a false verified badge
-            # — caught live in production.) Proceed, since blocking outright
-            # whenever the external API is unavailable would make the whole
-            # page unusable, but say plainly that nothing was confirmed.
-            st.warning(
-                f"**Проверка изображения недоступна:** {reason} (Pixtral AI). "
-                "Не удалось подтвердить, что это МРТ снимок головного мозга — "
-                "если загруженное изображение не медицинское, классификация ниже "
-                "не имеет смысла и не должна интерпретироваться."
+            # confirmed "yes, this is an MRI". An earlier version of this
+            # code treated this as non-blocking (showed a warning, then
+            # still ran inference) — that is the same fail-open shape as
+            # the original production bug, one layer down: the local QC
+            # above only catches unambiguous technical/compatibility
+            # problems, not "is this actually a brain MRI" in general, so
+            # an unverified image must not reach inference just because
+            # Pixtral happened to be unreachable.
+            st.error(
+                f"**Не удалось подтвердить, что загруженное изображение является МРТ "
+                f"головного мозга.** Автоматический анализ временно недоступен "
+                f"({reason}, Pixtral AI). Повторите попытку позже."
             )
+            st.stop()
         elif not is_valid:
             # Image is NOT a brain MRI - show error
             st.error(f"""
@@ -934,22 +976,38 @@ elif options == 'Диагностика':
             # Image validated successfully
             st.success(f"**Изображение проверено:** {reason} (Уверенность: {confidence})")
 
-        # Image-compatibility status: this app has no validated automatic
-        # check for MRI plane/sequence/skull-stripping compatibility with
-        # the training protocol (coronal T88 OASIS-1 slices) — Pixtral's
-        # check above only confirms "this looks like a brain MRI", not that
-        # it matches the model's training distribution. Rather than imply a
-        # check that does not exist, this status is always shown as
-        # unconfirmed (Section 6.11's plane-mismatch finding is exactly why
-        # this matters: a wrong-plane image can shift predictions).
-        st.warning(
-            "**Совместимость изображения с протоколом обучения не подтверждена.** "
-            "Модель обучалась на корональных, skull-stripped срезах OASIS-1 (T88, "
-            "128×128→224×224 после ресайза). Автоматической проверки плоскости/"
-            "последовательности/препроцессинга загруженного изображения не существует — "
-            "несоответствие (другая плоскость, другой скальп-стриппинг, другой скан-протокол) "
-            "может существенно исказить результат (см. Model Performance, раздел E4/E6)."
-        )
+        # Image Quality & MRI Compatibility report (v0.5): real measured
+        # values from the local QC/compatibility checks above, alongside
+        # the still-honest plane/sequence status — these genuinely cannot
+        # be determined from a 2D PNG/JPG without DICOM/NIfTI acquisition
+        # metadata, so they are reported as UNKNOWN rather than guessed
+        # (Section 6.11's plane-mismatch finding is exactly why this
+        # matters: a wrong-plane image can shift predictions).
+        with st.expander("📋 Контроль качества и совместимости изображения", expanded=True):
+            st.markdown(
+                f"- **Разрешение:** {quality_report.resolution[0]}×{quality_report.resolution[1]} px\n"
+                f"- **Резкость (Laplacian variance):** {quality_report.blur_score:.1f}\n"
+                f"- **Отличие цветовых каналов (grayscale check):** "
+                f"{compatibility_report.grayscale_mean_channel_delta:.2f}\n"
+                f"- **Доля нулевого фона:** {compatibility_report.background_zero_fraction:.3f} "
+                f"(ожидаемый диапазон OASIS-1: {OASIS1_ZERO_FRAC_RANGE[0]:.2f}-{OASIS1_ZERO_FRAC_RANGE[1]:.2f})\n"
+                f"- **Доля ненулевых пикселей на границе:** {compatibility_report.border_nonzero_fraction:.3f}\n"
+                f"- **Изменение при E5-C remask:** {compatibility_report.e5c_remask_change_fraction:.3f}\n"
+                f"- **Плоскость снимка:** НЕИЗВЕСТНО — {compatibility_report.plane_sequence_reason}\n"
+                f"- **Последовательность (сканирующий протокол):** НЕИЗВЕСТНО — "
+                f"{compatibility_report.plane_sequence_reason}"
+            )
+            if compatibility_report.oasis1_distribution_shift:
+                st.warning(
+                    "**Распределение фона отличается от обучающих данных OASIS-1.** " +
+                    " ".join(compatibility_report.reasons)
+                )
+            st.caption(
+                "Модель обучалась на корональных, skull-stripped срезах OASIS-1 (T88, "
+                "128×128→224×224 после ресайза). Автоматической проверки плоскости/"
+                "последовательности загруженного изображения не существует — несоответствие "
+                "может существенно исказить результат (см. Model Performance, раздел E4/E6)."
+            )
 
         # STAGE 2: Processing and prediction with loading animation
         with st.spinner('Анализ МРТ снимка с помощью модели ИИ...'):

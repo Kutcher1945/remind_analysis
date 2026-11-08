@@ -15,7 +15,7 @@ COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
 # Copy app source
-COPY app.py chatbot.py paciente.py gradcam.py model_arch.py ./
+COPY app.py chatbot.py paciente.py gradcam.py model_arch.py mri_quality.py ./
 COPY img/ ./img/
 COPY training/ ./training/
 
