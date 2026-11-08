@@ -1,5 +1,6 @@
 import streamlit as st
 from google import genai
+from google.genai.types import HttpOptions
 import os
 from dotenv import load_dotenv
 
@@ -63,7 +64,9 @@ def init_gemini():
     if not api_key:
         st.error('API ключ Gemini не настроен.')
         st.stop()
-    return genai.Client(api_key=api_key)
+    # gemini-3.1-flash-lite-preview is a preview model, only served under
+    # v1beta — the SDK's default v1 client 404s on it (confirmed in prod).
+    return genai.Client(api_key=api_key, http_options=HttpOptions(api_version="v1beta"))
 
 def get_gemini_response(client, question):
     try:

@@ -4,6 +4,7 @@ import streamlit as st
 from PIL import Image
 import torch
 from google import genai
+from google.genai.types import HttpOptions
 from dotenv import load_dotenv
 import base64
 import html
@@ -73,8 +74,10 @@ if not GEMINI_API_KEY:
     st.error("API ключ Gemini не настроен. Проверьте ваш файл .env или определите ключ в коде.")
     st.stop()
 
-# Configure Gemini
-_genai_client = genai.Client(api_key=GEMINI_API_KEY)
+# Configure Gemini — this model id is a preview release, only served under
+# the v1beta API surface; the SDK's default client targets v1, where it
+# 404s ("not found for API version v1"), confirmed live in production.
+_genai_client = genai.Client(api_key=GEMINI_API_KEY, http_options=HttpOptions(api_version="v1beta"))
 GEMINI_MODEL = 'gemini-3.1-flash-lite-preview'
 
 # Pixtral API Configuration — no hardcoded fallback key: if PIXTRAL_API_KEY
