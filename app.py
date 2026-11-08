@@ -271,7 +271,10 @@ def validate_mri_image(image_base64):
         image_base64: Base64 encoded image string
 
     Returns:
-        tuple: (is_valid: bool, message: str, confidence: str)
+        tuple: (is_valid: bool | None, message: str, confidence: str)
+            is_valid is None when the check itself could not be performed
+            (API error/timeout) — this is NOT the same as a confirmed "yes,
+            this is an MRI" and callers must not treat it as one.
     """
     validation_prompt = """Проанализируйте это изображение внимательно и определите, является ли оно МРТ снимком головного мозга.
 
@@ -338,11 +341,17 @@ def validate_mri_image(image_base64):
 
             return is_valid, reason, confidence
         else:
-            # API unavailable or key issue — skip validation, proceed
-            return True, "Проверка недоступна, анализ продолжен", "НИЗКАЯ"
+            # API unavailable or key issue — genuinely unknown, NOT validated.
+            # is_valid=None (not True) so the caller can't accidentally show
+            # this as a green "verified" result — a previous version of this
+            # function returned True here, which made the UI show a
+            # reassuring "Изображение проверено" success banner even though
+            # no check had actually run (caught in production: a clearly
+            # non-medical image sailed through with a false "verified" badge).
+            return None, "Проверка недоступна, анализ продолжен", "НИЗКАЯ"
 
-    except Exception as e:
-        return True, "Проверка пропущена, анализ продолжен", "НИЗКАЯ"
+    except Exception:
+        return None, "Проверка пропущена, анализ продолжен", "НИЗКАЯ"
 
 
 def analyze_brain_regions(image_base64, predicted_class, confidence_percent):
@@ -880,7 +889,22 @@ elif options == 'Диагностика':
         with st.spinner('Проверка изображения с помощью Pixtral AI...'):
             is_valid, reason, confidence = validate_mri_image(image_base64)
 
-        if not is_valid:
+        if is_valid is None:
+            # The check itself failed (API error/timeout) — this is NOT a
+            # confirmed "yes, this is an MRI", and must not be shown as one.
+            # (A previous version of this code showed a green "Изображение
+            # проверено" success banner in exactly this case, which let a
+            # clearly non-medical image through with a false verified badge
+            # — caught live in production.) Proceed, since blocking outright
+            # whenever the external API is unavailable would make the whole
+            # page unusable, but say plainly that nothing was confirmed.
+            st.warning(
+                f"**Проверка изображения недоступна:** {reason} (Pixtral AI). "
+                "Не удалось подтвердить, что это МРТ снимок головного мозга — "
+                "если загруженное изображение не медицинское, классификация ниже "
+                "не имеет смысла и не должна интерпретироваться."
+            )
+        elif not is_valid:
             # Image is NOT a brain MRI - show error
             st.error(f"""
             **Обнаружено недействительное изображение**
