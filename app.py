@@ -77,8 +77,11 @@ if not GEMINI_API_KEY:
 _genai_client = genai.Client(api_key=GEMINI_API_KEY)
 GEMINI_MODEL = 'gemini-3.1-flash-lite-preview'
 
-# Pixtral API Configuration
-PIXTRAL_API_KEY = os.getenv("PIXTRAL_API_KEY", "556m2SLKNQBicaqmK7V7OOB2Seld7TvY")
+# Pixtral API Configuration — no hardcoded fallback key: if PIXTRAL_API_KEY
+# isn't set, requests below get a 401 and validate_mri_image() correctly
+# reports "check unavailable" (is_valid=None) rather than silently working
+# off a secret committed to source.
+PIXTRAL_API_KEY = os.getenv("PIXTRAL_API_KEY", "")
 PIXTRAL_ENDPOINT = "https://api.mistral.ai/v1/chat/completions"
 
 # Page configuration
