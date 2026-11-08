@@ -143,15 +143,19 @@ class GradCAM:
         return Image.fromarray(overlayed)
 
 
-def generate_gradcam_visualization(model, input_tensor, original_image, class_names):
+def generate_gradcam_visualization(model, input_tensor, original_image, class_names, target_layer=None):
     """
     High-level function to generate complete Grad-CAM visualization.
 
     Args:
-        model: AlzheimerDetector model
-        input_tensor: Preprocessed input tensor (1, 3, 128, 128)
+        model: the classifier (AlzheimerDetector/TinyVGG or ResNet18)
+        input_tensor: Preprocessed input tensor matching the model's expected size
         original_image: Original PIL Image
         class_names: List of class names
+        target_layer: layer to hook for Grad-CAM. Defaults to the legacy
+            TinyVGG target (model.conv_block_2[2], its last Conv2d) when not
+            given, for backward compatibility — ResNet18 callers must pass
+            model.layer4[-1] explicitly (see training/gradcam_report.py).
 
     Returns:
         dict with:
@@ -161,10 +165,8 @@ def generate_gradcam_visualization(model, input_tensor, original_image, class_na
             - confidence: Prediction confidence (0-1)
             - heatmap_array: Raw numpy heatmap array
     """
-    # Get the last convolutional layer (conv_block_2)
-    # Model structure: Conv2d, ReLU, Conv2d, ReLU, MaxPool2d
-    # Index 2 is the last Conv2d layer (index -2 would be ReLU which doesn't work)
-    target_layer = model.conv_block_2[2]  # Last Conv2d layer
+    if target_layer is None:
+        target_layer = model.conv_block_2[2]  # legacy TinyVGG's last Conv2d
 
     # Create Grad-CAM object
     gradcam = GradCAM(model, target_layer)

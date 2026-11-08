@@ -17,7 +17,14 @@ RUN pip install --no-cache-dir -r requirements.txt
 # Copy app source
 COPY app.py chatbot.py paciente.py gradcam.py model_arch.py ./
 COPY img/ ./img/
-COPY models/ ./models/
+COPY training/ ./training/
+
+# Active research model checkpoints (ReMind v0.3/v0.4) — the app's
+# inference path loads these via training.models/training.train, not the
+# legacy models/alz_CNN.pt checkpoint (kept in the source repo, outside
+# this image, for reproducibility of the original notebook only).
+COPY runs/D/model.pt ./runs/D/model.pt
+COPY runs/E5C/model.pt ./runs/E5C/model.pt
 
 # Streamlit config — disable telemetry and set port
 RUN mkdir -p .streamlit && printf '\

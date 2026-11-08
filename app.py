@@ -1,23 +1,37 @@
 import os
+import sys
 import streamlit as st
 from PIL import Image
 import torch
-from torchvision import transforms
-from model_arch import AlzheimerDetector
 from google import genai
 from dotenv import load_dotenv
 import base64
+import html
 import io
+import logging
 import requests
 from gradcam import generate_gradcam_visualization, create_comparison_image
 import numpy as np
 import re
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from training.models import build_model
+from training.train import build_transform
+
+logger = logging.getLogger(__name__)
+
 # Markdown to HTML converter for better text rendering
 def md_to_html(text):
-    """Convert markdown text to properly formatted HTML."""
+    """Convert markdown text to properly formatted HTML.
+
+    Escapes the raw text first — this renders LLM output (Gemini/Pixtral),
+    which must not be trusted as HTML (a crafted prompt could otherwise get
+    the model to emit a <script> tag that runs in the viewer's browser).
+    Everything below only ever inserts tags we write ourselves."""
     if not text:
         return ""
+
+    text = html.escape(text)
 
     # Convert headers (do this before other formatting, most specific first)
     text = re.sub(r'^#### (.+)$', r'<h4 style="color: #000000; font-size: 1.1rem; margin: 1.2rem 0 0.6rem 0; font-weight: 700;">\1</h4>', text, flags=re.MULTILINE)
@@ -422,29 +436,73 @@ def analyze_brain_regions(image_base64, predicted_class, confidence_percent):
     except Exception as e:
         return "Региональный анализ недоступен. Рекомендации будут основаны только на диагнозе CNN модели."
 
-# Load Alzheimer's model
+# ===========================================================================
+# Research model registry (ReMind v0.3 / v0.4)
+#
+# The legacy TinyVGG checkpoint (models/alz_CNN.pt, trained on a different,
+# non-patient-grouped Kaggle dataset — see Notebooks/Alzehmier_CNN.ipynb) is
+# NOT loaded here. It is kept on disk only for research reproducibility of
+# the original notebook; it is not part of this app's active inference path.
+#
+# Both active models below are ResNet18 checkpoints from the OASIS-1
+# patient-level cross-validation study in research/background_debiasing/
+# and the main technical report (paper/). Preprocessing is loaded per
+# version via training.train.build_transform with that version's own
+# `augment` mode, so D and E5-C are never fed through each other's
+# transform (E5-C's eval-time transform applies a brain-remask step D's
+# does not; swapping them would be a silent preprocessing mismatch).
+# ===========================================================================
+RESEARCH_CLASS_NAMES = ["Mild Impairment", "No Impairment", "Very Mild Impairment"]
+# Moderate Impairment is not covered by either model: OASIS-1 has only 2
+# subjects with that label, 0 in any held-out split, so it was excluded
+# from training and evaluation throughout this research (see Section 3.3
+# of the technical report) rather than report a meaningless metric for it.
+
+MODEL_VERSIONS = {
+    "E5-C — ReMind v0.4 (рекомендуется)": {
+        "checkpoint": "runs/E5C/model.pt",
+        "backbone": "resnet18",
+        "augment": "bg_combined",
+        "short_name": "E5-C (ReMind v0.4)",
+        "description": (
+            "Та же архитектура и аугментация, что у D, плюс предрегистрированный "
+            "background/edge-debiasing (Section 6.12-6.13 технического отчёта). "
+            "5-fold CV macro-F1 = 0.568±0.052 (OASIS-1), background-sensitivity "
+            "Δp на 36% ниже, чем у D, без потери точности. Экспериментальная "
+            "проверка на внешнем Kaggle-наборе (E6) показала частичный, но "
+            "неподтверждённый независимо перенос этого эффекта."
+        ),
+    },
+    "D — ReMind v0.3 (для сравнения)": {
+        "checkpoint": "runs/D/model.pt",
+        "backbone": "resnet18",
+        "augment": "none",
+        "short_name": "D (ReMind v0.3)",
+        "description": (
+            "ResNet18 + геометрическая аугментация + class-weighted loss, без "
+            "background-debiasing. 5-fold CV macro-F1 = 0.564±0.053 (OASIS-1). "
+            "Внешний тест на Kaggle (Section 6.9) выявил сильный сдвиг "
+            "предсказаний к \"Very Mild Impairment\" (59.8%) — см. Model Performance."
+        ),
+    },
+}
+
+
 @st.cache_resource
-def load_model():
-    model = AlzheimerDetector(input_shape=3, hidden_units=10, output_shape=4, image_dimension=128).to("cpu")
-    model.load_state_dict(torch.load(f"models/alz_CNN.pt", map_location=torch.device('cpu')))
+def load_research_model(version_key):
+    cfg = MODEL_VERSIONS[version_key]
+    model = build_model(cfg["backbone"], len(RESEARCH_CLASS_NAMES)).to("cpu")
+    model.load_state_dict(torch.load(cfg["checkpoint"], map_location=torch.device("cpu")))
     model.eval()
-    return model
+    transform = build_transform(cfg["backbone"], cfg["augment"], train=False)
+    return model, transform
 
-model = load_model()
 
-# Class definitions in Russian
-class_names = ['Легкое нарушение', 'Умеренное нарушение', 'Нет нарушений', 'Очень легкое нарушение']
-
-# Preprocessing transformations
-transform = transforms.Compose([
-    transforms.Resize((128, 128)),
-    transforms.Lambda(lambda x: x.convert("RGB")),
-    transforms.ToTensor(),
-])
+class_names = RESEARCH_CLASS_NAMES
 
 # Sidebar
 st.sidebar.image('img/logo_3.jpg', width="stretch")
-options = st.sidebar.radio('Опции:', ['Данные пациента', 'Диагностика', 'Виртуальный ассистент'], index=1)
+options = st.sidebar.radio('Опции:', ['Данные пациента', 'Диагностика', 'Model Performance', 'Виртуальный ассистент'], index=1)
 
 # Main page image
 
@@ -750,16 +808,37 @@ elif options == 'Диагностика':
                 <div style='width:7px;height:7px;border-radius:50%;background:#22d3ee;
                             animation:fadeIn 1s infinite alternate;'></div>
                 <span style='font-size:0.72rem;font-weight:600;letter-spacing:0.18em;
-                             text-transform:uppercase;color:#22d3ee !important;'>ИИ-диагностика</span>
+                             text-transform:uppercase;color:#22d3ee !important;'>ИССЛЕДОВАТЕЛЬСКАЯ СИСТЕМА</span>
             </div>
             <h2 style='color:rgba(255,255,255,0.95) !important;font-size:2.2rem !important;
-                       margin-bottom:0.6rem !important;'>Диагностика на основе ИИ</h2>
-            <p style='color:rgba(255,255,255,0.38) !important;font-size:1rem;max-width:560px;margin:0 auto;line-height:1.6;'>
-                Классификация болезни Альцгеймера с использованием глубокого обучения и анализа МРТ.
-                Точность модели — <strong style='color:rgba(255,255,255,0.7) !important;'>95.47%</strong>
+                       margin-bottom:0.6rem !important;'>Исследовательская классификация по МРТ</h2>
+            <p style='color:rgba(255,255,255,0.38) !important;font-size:1rem;max-width:620px;margin:0 auto;line-height:1.6;'>
+                Классификация стадии когнитивных нарушений по МРТ с использованием глубокого обучения —
+                исследовательский прототип, не медицинское устройство.
+                Реальные метрики см. в разделе <strong style='color:rgba(255,255,255,0.7) !important;'>Model Performance</strong>.
             </p>
         </div>
     """, unsafe_allow_html=True)
+
+    st.warning(
+        "**Только для исследовательских целей.** Независимая внешняя валидация (ADNI/OASIS-3, "
+        "запланирована как E7) ещё не завершена. Результаты этого инструмента — это категория, "
+        "предложенная исследовательской моделью, а не медицинский диагноз, и не должны "
+        "использоваться для клинических решений."
+    )
+
+    col1, col2, col3 = st.columns([1, 2, 1])
+    with col2:
+        selected_version = st.radio(
+            "Модель:",
+            list(MODEL_VERSIONS.keys()),
+            index=0,
+            help="E5-C — текущая рекомендуемая исследовательская конфигурация (ReMind v0.4). D — предыдущая версия (v0.3), доступна для сравнения."
+        )
+        st.caption(MODEL_VERSIONS[selected_version]["description"])
+
+    research_model, research_transform = load_research_model(selected_version)
+    selected_short_name = MODEL_VERSIONS[selected_version]["short_name"]
 
     st.markdown("""
         <p style='text-align:center;font-size:0.9rem;color:rgba(255,255,255,0.3) !important;
@@ -825,26 +904,57 @@ elif options == 'Диагностика':
             # Image validated successfully
             st.success(f"**Изображение проверено:** {reason} (Уверенность: {confidence})")
 
+        # Image-compatibility status: this app has no validated automatic
+        # check for MRI plane/sequence/skull-stripping compatibility with
+        # the training protocol (coronal T88 OASIS-1 slices) — Pixtral's
+        # check above only confirms "this looks like a brain MRI", not that
+        # it matches the model's training distribution. Rather than imply a
+        # check that does not exist, this status is always shown as
+        # unconfirmed (Section 6.11's plane-mismatch finding is exactly why
+        # this matters: a wrong-plane image can shift predictions).
+        st.warning(
+            "**Совместимость изображения с протоколом обучения не подтверждена.** "
+            "Модель обучалась на корональных, skull-stripped срезах OASIS-1 (T88, "
+            "128×128→224×224 после ресайза). Автоматической проверки плоскости/"
+            "последовательности/препроцессинга загруженного изображения не существует — "
+            "несоответствие (другая плоскость, другой скальп-стриппинг, другой скан-протокол) "
+            "может существенно исказить результат (см. Model Performance, раздел E4/E6)."
+        )
+
         # STAGE 2: Processing and prediction with loading animation
         with st.spinner('Анализ МРТ снимка с помощью модели ИИ...'):
-            input_image = transform(image).unsqueeze(0)
+            # .convert("L") first, matching the exact eval-time preprocessing
+            # used to validate this checkpoint (research/external_validation
+            # scripts) — E5-C's transform computes its background mask from
+            # a single-channel array and would misbehave on a raw RGB upload.
+            input_image = research_transform(image.convert("L")).unsqueeze(0)
 
             with torch.no_grad():
-                output = model(input_image)
+                output = research_model(input_image)
                 probabilities = torch.nn.functional.softmax(output[0], dim=0)
                 confidence, predicted = torch.max(probabilities, 0)
                 predicted_class = class_names[predicted.item()]
                 confidence_percent = confidence.item() * 100
+                class_probabilities = {
+                    class_names[i]: probabilities[i].item() * 100 for i in range(len(class_names))
+                }
 
-            # Generate Grad-CAM visualization
+            # Generate Grad-CAM visualization (ResNet18: last residual block,
+            # the standard target — see training/gradcam_report.py)
             gradcam_results = generate_gradcam_visualization(
-                model, input_image, image, class_names
+                research_model, input_image, image, class_names,
+                target_layer=research_model.layer4[-1],
             )
 
-        # Display prediction with enhanced design
+        # Display prediction with enhanced design — framed explicitly as a
+        # research model's category assignment, not a diagnosis (per the
+        # project's own Discussion/Limitations section).
         st.markdown(f"""
             <div class='prediction-box'>
-                <h3>Результат диагностики</h3>
+                <h3>Результат исследовательской классификации</h3>
+                <p style='color:rgba(255,255,255,0.45) !important;font-size:0.85rem;margin:0.3rem 0 0.8rem 0;'>
+                    Модель: {selected_short_name}
+                </p>
                 <p style='font-size:2.2rem;margin:1rem 0 0.5rem 0;font-weight:800;
                           background:linear-gradient(135deg,rgba(255,255,255,0.95),rgba(255,255,255,0.6));
                           -webkit-background-clip:text;-webkit-text-fill-color:transparent;'>
@@ -853,11 +963,28 @@ elif options == 'Диагностика':
                 <div style='display:inline-flex;align-items:center;gap:8px;margin-top:1rem;
                             background:rgba(34,211,238,0.12);border:1px solid rgba(34,211,238,0.3);
                             border-radius:999px;padding:8px 20px;'>
-                    <span style='color:rgba(255,255,255,0.5) !important;font-size:0.85rem;'>Уверенность:</span>
+                    <span style='color:rgba(255,255,255,0.5) !important;font-size:0.85rem;'>Softmax (топ-класс):</span>
                     <strong style='color:#22d3ee !important;font-size:1rem;'>{confidence_percent:.1f}%</strong>
                 </div>
             </div>
             """, unsafe_allow_html=True)
+
+        st.info(
+            f"**Исследовательская модель ({selected_short_name}) определила категорию, соответствующую "
+            f"«{predicted_class}». Результат не является медицинским диагнозом и требует клинической оценки.**"
+        )
+
+        # Full softmax distribution, explicitly labeled as not a clinical
+        # probability (ResNet18 trained with plain cross-entropy on
+        # 163-197 patients, no temperature scaling/calibration step).
+        st.markdown(
+            "<p style='color:rgba(255,255,255,0.4) !important;font-size:0.85rem;margin:1.2rem 0 0.4rem 0;'>"
+            "Softmax-распределение по всем категориям модели "
+            "(<em>не калиброванные клинические вероятности</em>):</p>",
+            unsafe_allow_html=True,
+        )
+        for cname, pct in sorted(class_probabilities.items(), key=lambda kv: -kv[1]):
+            st.progress(min(max(pct / 100, 0.0), 1.0), text=f"{cname}: {pct:.1f}%")
 
         # Display Grad-CAM Visualization
         st.markdown("<br>", unsafe_allow_html=True)
@@ -1007,9 +1134,9 @@ elif options == 'Диагностика':
 
 **ДИАГНОСТИЧЕСКИЕ ДАННЫЕ ПАЦИЕНТА:**
 
-1. **Диагноз модели ИИ:** {diagnosis}
-   - Уверенность модели: {confidence:.1f}%
-   - Обучена на обширном датасете МРТ болезни Альцгеймера (точность 95.47%)
+1. **Исследовательская категория модели ИИ (НЕ диагноз):** {diagnosis}
+   - Softmax топ-класса: {confidence:.1f}% (не калиброванная клиническая вероятность)
+   - Модель: {selected_short_name}, валидирована patient-level 5-fold CV на OASIS-1 (macro-F1 ≈0.56-0.57). Независимая внешняя валидация не завершена; известный экспериментальный тест на другом датасете выявил существенный сдвиг предсказаний — см. Model Performance.
 
 2. **Области фокуса модели ИИ (Grad-CAM анализ):**
    - CNN модель в основном сосредоточилась на: гиппокампальных областях, желудочковой системе и корковых областях
@@ -1106,11 +1233,11 @@ IX. ИССЛЕДОВАНИЯ И КЛИНИЧЕСКИЕ ИСПЫТАНИЯ
                 st.session_state.analysis_step = 2
 
             # Display comprehensive disclaimer
-            st.warning("""
+            st.warning(f"""
                 **КРИТИЧЕСКОЕ МЕДИЦИНСКОЕ ПРЕДУПРЕЖДЕНИЕ**
 
                 Этот комплексный анализ интегрирует:
-                - Диагноз CNN модели (точность 95.47% на тестовых данных)
+                - Исследовательская категория модели ИИ ({selected_short_name}, 5-fold CV macro-F1 ≈0.56-0.57 на OASIS-1 — не точность на независимых данных)
                 - Визуализация внимания Grad-CAM (прозрачность решений ИИ)
                 - Региональный анализ мозга Pixtral (радиологическая интерпретация ИИ)
                 - Медицинские знания Gemini (рекомендации на основе доказательств)
@@ -1173,20 +1300,109 @@ IX. ИССЛЕДОВАНИЯ И КЛИНИЧЕСКИЕ ИСПЫТАНИЯ
                     Готов к анализу
                 </h3>
                 <p style='color:rgba(255,255,255,0.4) !important;font-size:0.95rem;line-height:1.7;'>
-                    Загрузите МРТ снимок выше, чтобы начать анализ болезни Альцгеймера с помощью ИИ.
-                    Модель классифицирует стадию и предоставит детальные выводы.
+                    Загрузите МРТ снимок выше, чтобы начать исследовательский анализ.
+                    Модель предложит исследовательскую категорию и детальные выводы — не медицинский диагноз.
                 </p>
                 <div style='margin-top:1.8rem;padding:1rem 1.5rem;
                             background:rgba(59,91,219,0.08);border:1px solid rgba(59,91,219,0.2);
                             border-radius:12px;display:inline-block;'>
                     <p style='margin:0;color:rgba(255,255,255,0.45) !important;font-size:0.85rem;line-height:1.8;'>
                         <strong style='color:rgba(255,255,255,0.7) !important;'>Поддерживаемые форматы:</strong> JPG, JPEG, PNG<br>
-                        <strong style='color:rgba(255,255,255,0.7) !important;'>Точность модели:</strong>
-                        <span style='color:#22d3ee !important;font-weight:600;'> 95.47%</span>
+                        <strong style='color:rgba(255,255,255,0.7) !important;'>Реальные метрики:</strong>
+                        <span style='color:#22d3ee !important;font-weight:600;'> см. раздел Model Performance</span>
                     </p>
                 </div>
             </div>
         """, unsafe_allow_html=True)
+
+elif options == 'Model Performance':
+    st.markdown("""
+        <div style='text-align:center; padding: 2rem 0 2rem 0;'>
+            <h2 style='color:rgba(255,255,255,0.95) !important;font-size:2rem !important;
+                       margin-bottom:0.6rem !important;'>Model Performance</h2>
+            <p style='color:rgba(255,255,255,0.38) !important;font-size:1rem;max-width:640px;margin:0 auto;line-height:1.6;'>
+                Реальные, измеренные результаты исследования ReMind.AI — без маркетинговых цифр.
+                Источники: paper/ReMind_AI_Technical_Report.docx,
+                research/background_debiasing/, research/external_validation/.
+            </p>
+        </div>
+    """, unsafe_allow_html=True)
+
+    st.warning(
+        "**Ни одна из цифр ниже не является валидированной внешней точностью.** "
+        "Внутренняя (OASIS-1) кросс-валидация и внешние Kaggle-тесты измеряют разные вещи "
+        "и не должны смешиваться (см. предупреждения в каждом разделе)."
+    )
+
+    st.markdown("### 1. Внутренняя валидация (OASIS-1, patient-level 5-fold CV)")
+    st.markdown(
+        "Та же `StratifiedGroupKFold` (seed=42), одинаковые по пациентам фолды для всех конфигураций "
+        "— метрики напрямую сравнимы между строками. Moderate Impairment исключён из обучения и "
+        "оценки везде (2 пациента всего в OASIS-1, 0 в любом held-out split)."
+    )
+    st.markdown("""
+| Конфигурация | Macro-F1 (5-fold) | Δp (background sensitivity) | No Impairment recall | Very Mild recall | Mild recall |
+|---|---|---|---|---|---|
+| D — ReMind v0.3 | 0.564 ± 0.053 | 0.148 ± 0.029 | 0.69 | 0.58 | 0.44 |
+| E5-A (background randomize) | 0.425 ± 0.035 | 0.110 ± 0.017 *(confounded — см. ниже)* | 0.92 | **0.05** | 0.48 |
+| E5-B (brain remask) | 0.542 ± 0.048 | 0.124 ± 0.022 | 0.72 | 0.58 | 0.37 |
+| **E5-C — ReMind v0.4** | **0.568 ± 0.052** | **0.095 ± 0.011** | 0.69 | 0.57 | 0.48 |
+""")
+    st.caption(
+        "E5-A's lower Δp is a confound, not genuine robustness: Very Mild recall collapsed to 0.05 "
+        "(3/60) — the model largely stopped using its input, which trivially lowers background "
+        "sensitivity too. E5-C is the only debiasing variant with lower Δp and no recall collapse — "
+        "the basis for it being the recommended (v0.4) model. Full protocol/results: "
+        "research/background_debiasing/E5_PROTOCOL.md, E5_RESULTS.md."
+    )
+
+    st.markdown(
+        "**Checkpoint actually loaded by this app** (a single fixed train/val/test split, seed=42 — "
+        "not the cross-validated estimate above, which averages 5 different splits): "
+        "D's own held-out test macro-F1 = 0.491, E5-C's = 0.508. Use the CV table above for a "
+        "generalization estimate; these two numbers describe only the specific checkpoint files on disk."
+    )
+
+    st.markdown("### 2. External validation (Kaggle `augmented-alzheimer-mri-dataset`, non-CDR labels)")
+    st.markdown(
+        "**Not a validated accuracy estimate** — this dataset's labels are not documented as "
+        "clinician-assigned CDR, and it provides no subject identifier. Results below are a "
+        "distribution-shift probe, not a second accuracy number."
+    )
+    st.markdown("""
+| Metric (same 400 images, paired) | D — v0.3 | E5-C — v0.4 |
+|---|---|---|
+| "Very Mild Impairment" prediction rate | 59.8% | 51.7% |
+| "Mild Impairment" prediction rate | 20.5% | 28.0% |
+| "No Impairment" prediction rate | 19.8% | 20.2% |
+| Mean softmax confidence | 0.515 | 0.510 |
+| Background sensitivity Δp (same formula as above) | 0.155 | 0.113 (−27%) |
+""")
+    st.caption(
+        "E5-C's background-sensitivity reduction transfers to this external set at a magnitude "
+        "comparable to the internal OASIS-1 result (−27% here vs. −36% internally), without the "
+        "confidence/entropy or class-collapse artifact seen in E5-A. The majority-class bias toward "
+        "\"Very Mild Impairment\" is reduced, not solved. This comparison is explicitly exploratory, "
+        "not confirmatory — the Kaggle set was already used to motivate the E5 hypothesis, so it "
+        "cannot serve as independent validation of E5-C. Full results: "
+        "research/external_validation/EXTERNAL_VALIDATION_REPORT.md, E6_RESULTS.md."
+    )
+
+    st.markdown("### 3. Known limitations")
+    st.markdown("""
+- **Sample size**: 234 OASIS-1 subjects total — small by clinical-validation standards.
+- **Moderate Impairment is not covered by either model** — only 2 subjects in all of OASIS-1, 0 in any held-out split.
+- **No independent external validation yet.** The Kaggle checks above are exploratory distribution-shift probes, not accuracy estimates against clinician-assigned labels. A genuinely independent cohort (ADNI or OASIS-3/4, referred to as **E7** in this project's roadmap) has not yet been run.
+- **Imaging-plane and background/edge-pixel sensitivity are both real, independently demonstrated failure modes** (Sections 6.10-6.11 of the technical report) — not ranked against each other, since they are mechanistically different and not directly comparable.
+- **Geometric perturbation sensitivity**: small rotations/scale changes (±5°, ±5%) flip the predicted class on roughly a fifth to a third of OASIS-1 test images — unresolved as of this version.
+- **CDR is a clinical rating instrument**, not a histopathological or biomarker-confirmed diagnosis. This model predicts CDR category from imaging, not "Alzheimer's disease" as a pathological entity.
+""")
+
+    st.info(
+        "Full technical report: paper/ReMind_AI_Technical_Report.docx. "
+        "All medical-sounding output in the Диагностика tab is a research model's category prediction, "
+        "not a diagnosis — see the disclaimers there."
+    )
 
 elif options == 'Виртуальный ассистент':
     exec(open("chatbot.py", encoding="utf-8").read())
@@ -1199,15 +1415,15 @@ st.markdown("""
                 ReMind.AI
             </p>
             <p style='font-size:0.85rem;color:rgba(255,255,255,0.35) !important;line-height:1.7;margin-bottom:1.2rem;'>
-                Обнаружение болезни Альцгеймера с помощью ИИ.<br>
-                Архитектура PyTorch TinyVGG16 · Точность 95.47%
+                Исследовательская классификация стадии когнитивных нарушений по МРТ.<br>
+                Архитектура PyTorch ResNet18 (ReMind v0.3/v0.4) · реальные метрики — см. раздел Model Performance
             </p>
             <div style='display:inline-block;padding:0.75rem 1.2rem;background:rgba(251,191,36,0.08);
                         border:1px solid rgba(251,191,36,0.25);border-radius:10px;margin-bottom:1.5rem;'>
                 <p style='margin:0;font-size:0.8rem;color:rgba(255,255,255,0.5) !important;line-height:1.6;'>
-                    <strong style='color:rgba(251,191,36,0.9) !important;'>⚠ Медицинское предупреждение:</strong>
-                    Результаты должны быть интерпретированы квалифицированными специалистами.
-                    Инструмент предназначен для помощи, а не для замены врача.
+                    <strong style='color:rgba(251,191,36,0.9) !important;'>⚠ Только для исследовательских целей:</strong>
+                    результаты — не медицинский диагноз. Независимая внешняя валидация не завершена.
+                    Инструмент не предназначен для клинических решений.
                 </p>
             </div>
             <p style='font-size:0.75rem;color:rgba(255,255,255,0.2) !important;'>

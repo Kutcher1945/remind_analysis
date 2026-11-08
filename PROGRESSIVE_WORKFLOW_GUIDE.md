@@ -191,9 +191,9 @@ classification of "Mild Impairment"...
 ```
 **PATIENT DIAGNOSTIC DATA:**
 
-1. **AI Model Diagnosis:** Mild Impairment
-   - Model Confidence: 87.3%
-   - Trained on extensive Alzheimer's MRI dataset (95.47% accuracy)
+1. **AI Model Research Category (NOT a diagnosis):** Mild Impairment
+   - Softmax top-class: 87.3% (not a calibrated clinical probability)
+   - Model: E5-C (ReMind v0.4), patient-level 5-fold CV macro-F1 ≈0.56-0.57 on OASIS-1; independent external validation not yet complete — see Model Performance
 
 2. **AI Model Focus Areas (Grad-CAM Analysis):**
    - The CNN model primarily focused on: hippocampal regions,
@@ -287,7 +287,7 @@ CNN Diagnosis (Mild Impairment, 87.3% confidence)
 ⚠️ CRITICAL MEDICAL DISCLAIMER
 
 This comprehensive analysis integrates:
-- ✅ CNN Model Diagnosis (95.47% accuracy on test data)
+- ✅ AI Model Research Category (patient-level 5-fold CV macro-F1 ≈0.56-0.57 on OASIS-1 — not a diagnosis, not an external-validated accuracy)
 - ✅ Grad-CAM Attention Visualization (AI decision transparency)
 - ✅ Pixtral Regional Brain Analysis (AI radiological interpretation)
 - ✅ Gemini Medical Knowledge (Evidence-based recommendations)

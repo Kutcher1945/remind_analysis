@@ -8,6 +8,8 @@
 
 > **Author:** Natalie Pilkington González
 
+> **⚠️ Research status note (current as of this repository's `remind_analysis` work):** The deployed `app.py` application described below has been updated to use ResNet18 models trained and validated through a separate, rigorous research effort on the OASIS-1 dataset (patient-level cross-validation, external validation, and a pre-registered background-debiasing study — see `paper/ReMind_AI_Technical_Report.docx` and the app's own **Model Performance** page). It no longer loads the original TinyVGG16 checkpoint or the 99.90%/95.47% accuracy figures quoted in the **Performance Metrics** section below — those numbers describe the *original* model (image-level, non-patient-grouped training/test split on a different Kaggle dataset) and are kept here only as historical/reproducibility documentation of that original notebook, not as a claim about the currently deployed app. The currently deployed models' real, patient-level cross-validated macro-F1 is **0.56–0.57**, with documented external-generalization limitations — see **Model Performance** in the app for the full picture. All predictions from this tool are research-stage category assignments, not medical diagnoses.
+
 ## 📋 Project Description
 
 This project is a **classification** exercise to determine the stage of **Alzheimer's disease** from **MRI** (Magnetic Resonance Imaging) scans of patients with this condition.
@@ -241,7 +243,9 @@ root
 
 ## ⚠️ Disclaimer
 
-The resources used in this project for diagnosis as well as for information about treatments or lifestyle advice **do not in any case substitute a medical consultation**.
+**This is a research prototype, not a medical device, and its output is not a diagnosis.** The category the model assigns to an uploaded MRI is a research prediction from a model whose independent external validation is not yet complete (see **Model Performance** in the app, and `research/external_validation/` and `research/background_debiasing/` in this repository) — it is not clinical evidence on its own and must not be used for clinical decision-making.
+
+The resources used in this project — classification results, treatment information, or lifestyle advice — **do not in any case substitute a medical consultation**.
 
 It is recommended to use this tool only as **guidance and always supported by the judgment of a medical professional**.
 
